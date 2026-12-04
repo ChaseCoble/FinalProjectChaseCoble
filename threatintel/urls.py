@@ -5,9 +5,16 @@
 from django.contrib.auth import views as auth_views
 from django.urls import path
 
-from threatintel import views
+from threatintel import api, views
 
 urlpatterns = [
+    # Bearer-token JSON API (threatintel/api.py); no session auth, so CSRF-exempt
+    path("api/cves/", api.search_cves, name="api_search_cves"),
+    path("api/cves/<str:cve_id>/", api.cve_detail, name="api_cve_detail"),
+    path("api/watchlist/", api.watchlist, name="api_watchlist"),
+    path("api/watchlist/<str:cve_id>/", api.watchlist_add, name="api_watchlist_add"),
+    path("api/dashboard-summary/", api.dashboard_summary, name="api_dashboard_summary"),
+    path("api/exposures/", api.exposures, name="api_exposures"),
     path("", views.dashboard, name="dashboard"),
     path("about/", views.about, name="about"),
     path("cve/<str:cve_id>/", views.detail, name="detail"),

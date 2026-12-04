@@ -2,50 +2,106 @@
 # Chase Coble
 # Final Project
 
+import asyncio
 import functools
 import inspect
 import json
 import os
 import sys
-from pathlib import Path
+import urllib.error
+import urllib.parse
+import urllib.request
 
-import django
-from asgiref.sync import sync_to_async
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
-# Run as a script, Python only puts mcp_server/ on sys.path; the repo root is
-# needed to import the settings module and the threatintel app
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
-django.setup()
+# The MCP server has no database access of its own: every tool calls the
+# deployed Django app's /api/ endpoints over HTTP, with the caller's token
+# as a Bearer header. The Django app resolves the token and scopes the data.
+API_BASE_URL = os.environ.get("THREATINTEL_API_BASE_URL", "").rstrip("/")
+# urllib would also open file:// and other schemes, so only http(s) is allowed
+if urllib.parse.urlsplit(API_BASE_URL).scheme not in ("http", "https"):
+    sys.exit("THREATINTEL_API_BASE_URL must be set to an http:// or https:// URL")
 
-from threatintel import services  # noqa: E402 (needs django.setup() first)
-from threatintel.models import Watch  # noqa: E402
+HTTP_TIMEOUT_SECONDS = 10
 
 mcp = FastMCP("threatintel")
 
 
+class InvalidToken(Exception):
+    pass
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    # urllib copies the Authorization header onto a redirect, even to another
+    # host, so redirects are never followed; a 3xx surfaces as an HTTPError
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirects)
+
+
+def api_request(token, method, path, body=None):
+    # Blocking; tools run it in a worker thread so the event loop stays free.
+    # The token only ever goes into the Authorization header, never a URL,
+    # an error message or a log line.
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(API_BASE_URL + path, data=data, headers=headers, method=method)
+    try:
+        with OPENER.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise InvalidToken from None
+        # Pass the API's own {"error": ...} message through; anything else
+        # (an HTML error page, a redirect) is reported by status code only
+        try:
+            message = json.loads(exc.read())["error"]
+        except (ValueError, KeyError, TypeError):
+            message = f"api error {exc.code}"
+        raise ValueError(message) from None
+    except (urllib.error.URLError, TimeoutError):
+        raise ValueError("api unavailable") from None
+
+
+def cve_path_segment(cve_id):
+    # The API validates CVE IDs (after checking the token), so nothing is
+    # validated here. A missing ID is sent as a value the API will reject as
+    # malformed, so a bad token is still reported as "invalid token"
+    return urllib.parse.quote(cve_id or "missing", safe="")
+
+
+def invalid_token_result():
+    # Returned, not raised: FastMCP prefixes a raised error's text with
+    # "Error executing tool <name>: "
+    return CallToolResult(content=[TextContent(type="text", text="invalid token")], isError=True)
+
+
 def require_token(fn):
-    # The tool body receives the resolved user, never the raw token
+    # The tool body receives the token and returns a plain dict; the wrapper
+    # turns a rejected token into the exact "invalid token" result
     @functools.wraps(fn)
     async def wrapper(token: str, *args, **kwargs):
-        # FastMCP runs tools inside its event loop, where Django refuses ORM
-        # calls, so the lookup and the body run in a worker thread
-        user = await sync_to_async(services.resolve_agent_token)(token)
-        if user is None:
-            # Returned, not raised: FastMCP prefixes a raised error's text
-            # with "Error executing tool <name>: "
-            return CallToolResult(content=[TextContent(type="text", text="invalid token")], isError=True)
-        payload = await sync_to_async(fn)(user, *args, **kwargs)
-        # Tool bodies return a plain dict: sent as structuredContent, plus the
-        # same JSON as text for clients that only read content
+        # Rejected locally without a request: empty, or anything that could
+        # not be a token and would break or inject into the HTTP header
+        if not token or not token.isprintable() or any(c.isspace() for c in token):
+            return invalid_token_result()
+        try:
+            payload = await asyncio.to_thread(fn, token, *args, **kwargs)
+        except InvalidToken:
+            return invalid_token_result()
+        # Sent as structuredContent, plus the same JSON as text for clients
+        # that only read content
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(payload))], structuredContent=payload)
 
-    # FastMCP builds the tool schema from the signature, and functools.wraps
-    # would make that the body's (user, ...) -> dict. Clients must send token
-    # instead, and a CallToolResult return type stops FastMCP validating the
-    # result against an output schema the "invalid token" result can't match
+    # FastMCP builds the tool schema from the signature. Keep the body's
+    # parameters, with token typed as str, and a CallToolResult return type so
+    # FastMCP doesn't validate the "invalid token" result against an output schema
     signature = inspect.signature(fn)
     token_param = inspect.Parameter("token", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=str)
     wrapper.__signature__ = signature.replace(
@@ -55,46 +111,51 @@ def require_token(fn):
     return wrapper
 
 
-# Auth only. Each tool's behavior comes with the tests that pin it.
-PENDING = "pending: no test pins this tool's behavior yet"
+# Every argument except token is optional in the tool schema, because FastMCP
+# validates arguments before require_token runs: a required argument would let
+# a caller with a bad token see "Field required" instead of "invalid token".
+# Raised errors reach the client as "Error executing tool <name>: <message>".
 
 
 @mcp.tool()
 @require_token
-def search_cves(user) -> dict:
-    raise NotImplementedError(PENDING)
+def search_cves(token, query: str | None = None) -> dict:
+    # The API's first page only; no query lists everything, newest first
+    path = "/api/cves/"
+    if query:
+        path += "?" + urllib.parse.urlencode({"q": query})
+    return api_request(token, "GET", path)
 
 
 @mcp.tool()
 @require_token
-def get_cve_detail(user) -> dict:
-    raise NotImplementedError(PENDING)
+def get_cve_detail(token, cve_id: str | None = None) -> dict:
+    return api_request(token, "GET", f"/api/cves/{cve_path_segment(cve_id)}/")
 
 
 @mcp.tool()
 @require_token
-def list_watchlist(user) -> dict:
-    # Scoped to the token's user only
-    watches = Watch.objects.filter(user=user).select_related("vulnerability").order_by("-created")
-    return {"watchlist": [{"cve_id": w.vulnerability.cve_id, "note": w.note} for w in watches]}
+def list_watchlist(token) -> dict:
+    body = api_request(token, "GET", "/api/watchlist/")
+    return {"watchlist": body["results"]}
 
 
 @mcp.tool()
 @require_token
-def add_to_watchlist(user) -> dict:
-    raise NotImplementedError(PENDING)
+def add_to_watchlist(token, cve_id: str | None = None, note: str = "") -> dict:
+    return api_request(token, "POST", f"/api/watchlist/{cve_path_segment(cve_id)}/", body={"note": note})
 
 
 @mcp.tool()
 @require_token
-def get_dashboard_summary(user) -> dict:
-    raise NotImplementedError(PENDING)
+def get_dashboard_summary(token) -> dict:
+    return api_request(token, "GET", "/api/dashboard-summary/")
 
 
 @mcp.tool()
 @require_token
-def check_asset_exposure(user) -> dict:
-    raise NotImplementedError(PENDING)
+def check_asset_exposure(token) -> dict:
+    return api_request(token, "GET", "/api/exposures/")
 
 
 # Importing this module must not start the stdio server

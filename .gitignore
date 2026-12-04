@@ -1,6 +1,30 @@
-.venv/
-__pycache__/
-db.sqlite3
+# Secrets and keys
 .env
-staticfiles/
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+authorized_keys
 
+# Server state and backups
+config.yaml*
+*.db
+*.db-*
+*.sqlite*
+*.zip
+
+# Unredacted material
+raw/
+
+# Filler
+__pycache__/
+*.pyc
+
+# Virtual Environments
+.venv/
+venv/
+*.tar
+*.tar
+RUNBOOK.local.md
+raw/

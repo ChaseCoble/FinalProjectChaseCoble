@@ -189,7 +189,7 @@ def test_a_session_for_a_deleted_user_is_anonymous(client):
     register(client)
     login(client)
     get_user_model().objects.all().delete()
-    response = client.get("/watchlist/")
+    response = client.get("/assets/")
     assert response.status_code == 302
     assert urlparse(response["Location"]).path == LOGIN
 

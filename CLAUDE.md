@@ -17,7 +17,7 @@ Standing instructions for Claude Code in this repository. Read the whole file be
 - **Do not guess at API or library behavior.** If you are not certain what a Django function, setting or class does in the installed version — or what the installed `mcp` package (pinned `<2`, currently `1.30.0`) does — say so and suggest checking the documentation or testing it directly. This matters most for the items under "Names to verify" below.
 - **Record decisions.** When the user confirms a decision or finding, offer a one-line entry for `DECISIONS.md` and wait for approval. Never add entries unprompted, and never state reasoning the user has not given.
 - **Never change the repository's history or index.** No `git commit`, `git push`, `git add`, `git reset` or similar. The user commits.
-- **Dependencies for this project.** Runtime: `django`, `mcp` (pinned `<2`; do not tighten this to an exact pin — it matches the earlier project's precedent and there is no test requiring a narrower pin), `streamlit` (dashboard process only). Dev: `pytest`, `pytest-django`. If a task seems to need anything beyond this list, stop and ask.
+- **Dependencies for this project.** Runtime: `django`, `mcp` (pinned `<2`; do not tighten this to an exact pin — it matches the earlier project's precedent and there is no test requiring a narrower pin), plus whatever HTTP client library the MCP server uses to call `/api/` -- confirm this is the same one already used by the existing NVD/KEV fetcher rather than introducing a second one. No separate dashboard dependency; the dashboard is the existing Django `/` view, extended. Dev: `pytest`, `pytest-django`. If a task seems to need anything beyond this list, stop and ask.
 - **Implement only as much as the currently-failing test requires.** Do not add tool behavior, helper functions, or scaffolding that no test calls for yet. A test that only checks tool *registration* (e.g. `list_tools()`) does not license building out each tool's full behavior — that comes with its own later test.
 
 ## Security posture
@@ -31,7 +31,9 @@ Standing instructions for Claude Code in this repository. Read the whole file be
 ## Project: Threat Intel Aggregator (INF601 Final Project, Django)
 
 ### Context
-This is the capstone extension of the pentested Mini Project 6 Django app (same `threatintel` app, same KEV/NVD aggregation core — that code and its tests are already green and are not to be second-guessed here). This term adds: a per-user `Asset` inventory, an `AgentToken` identity scheme, an MCP server exposing read/write tools over stdio, a Streamlit dashboard, and an Agent Skill that triages exposure. Public deployment target is the same box Django already runs on (already internet-reachable). "Accepted risk: no TLS/HSTS" from the pentest still stands for this deployment and is not being revisited.
+This is the capstone extension of the pentested Mini Project 6 Django app (same `threatintel` app, same KEV/NVD aggregation core — that code and its tests are already green and are not to be second-guessed here). This term adds: a per-user `Asset` inventory, an `AgentToken` identity scheme, an MCP server exposing read/write tools over stdio, a merged dashboard (the existing `/` view, extended -- not a separate app), a JSON API under `/api/` for the MCP server to call, and an Agent Skill that triages exposure.
+
+Deployment is now two machines, not one: Django is deployed publicly on the class-provided server (confirmed HTTPS); the MCP server runs on Chase's personal dev machine and reaches Django only over that public HTTPS endpoint, authenticating with the agent's token as a Bearer header. The old pentest-era "accepted risk: no TLS/HSTS" no longer applies to this deployment -- TLS is now load-bearing, not accepted risk, because a bearer token travels over the public internet on every tool call. The MCP server's HTTP client must refuse to send the token to a non-`https://` base URL (localhost/127.0.0.1 is exempt, since that's how the test suite's `live_server`-backed tests work).
 
 ### Rules for every slice
 - Never edit `tests/` or `pytest.ini`. If a test looks wrong, stop and say so.
@@ -52,9 +54,10 @@ This is the capstone extension of the pentested Mini Project 6 Django app (same 
 
 ### Layout
 - Existing: project package `config/`, app `threatintel/` (models, services, throttle, views, forms, urls, admin, templates, static — unchanged, already green).
-- New this term: `mcp_server/server.py`, sibling to `manage.py` at the repo root. It bootstraps Django directly (`os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")` then `django.setup()`) and talks to the ORM in-process — no REST layer, no network port, runs over stdio only.
+- `mcp_server/server.py`, sibling to `manage.py` at the repo root. It has **no Django/ORM access at all** -- no `django.setup()`, no settings import, nothing. Every tool call makes an authenticated HTTP request to the deployed Django app's `/api/` endpoints (base URL from the `THREATINTEL_API_BASE_URL` env var), with the token forwarded as `Authorization: Bearer <token>`. It runs over stdio to whatever spawns it (Claude Code on Chase's dev machine); there is no network port on the MCP server's own side.
 - New model code (`AgentToken`, `Asset`, `exposure_for_user`) lives in `threatintel/models.py` / `threatintel/services.py` alongside the existing models and services, following their existing style.
-- Dashboard is a separate Streamlit app/process (own `.py` entry point, port 8501 default), not part of the Django app. It reads via the ORM the same way the MCP server does.
+- `threatintel`'s new `/api/` views are the only thing in this project with direct DB access for anything agent-related now. They resolve the Bearer token via `services.resolve_agent_token` (same function the old in-process MCP auth used) and should reuse `services.py`'s existing validation logic (malformed/unknown CVE, duplicate-watch, note length) rather than reimplementing it -- that logic is already shared with the HTML views.
+- Dashboard is **not** a separate app or process. It's the existing Django `/` view, extended: public vuln list for everyone, plus (when logged in) that user's watchlist and asset exposures on the same page. `/watchlist/` as a dedicated page is gone -- it 302-redirects to `/`. `/` is `never_cache` now, unconditionally, since it carries per-user data for authenticated visitors.
 
 ### New this term — what the tests pin
 
@@ -70,20 +73,25 @@ This is the capstone extension of the pentested Mini Project 6 Django app (same 
 
 **MCP server (`mcp_server/server.py`)**
 - Six tools: `search_cves`, `get_cve_detail`, `list_watchlist`, `add_to_watchlist`, `get_dashboard_summary`, `check_asset_exposure`.
-- Every tool takes an explicit `token` argument. There is no session or cookie state across stdio calls — each call is a fresh, stateless invocation, so identity must be re-resolved every time: look up the presented string against `AgentToken`, scoped to that token's user only. Never a fixed/env-var user, never "stub it."
+- Every tool takes an explicit `token` argument. There is no session or cookie state across stdio calls — each call is a fresh, stateless invocation. The MCP server itself does not resolve the token anymore (it has no DB access); it forwards the token as a Bearer header on the HTTP call to Django's `/api/` endpoints, and Django resolves it via `services.resolve_agent_token` and returns 401 for a bad one. The MCP server's job is just to translate: a 401 becomes the `CallToolResult(isError=True, content="invalid token")` the tests pin; other Django error responses (`unknown cve`, `already watching`, `malformed cve id`) become raised exceptions with that same wording, so FastMCP's own error wrapping produces the `.endswith(...)` text the tests check.
 - Guard the module so importing it for tests does not start the stdio server (`if __name__ == "__main__": mcp.run()` or equivalent) — tests boot it as a real subprocess and talk to it over stdio to confirm this guard holds and `list_tools()` responds, not by importing it in-process.
+
+**New this term — Django `/api/` layer**
+- JSON endpoints under `/api/`, one per MCP tool, authenticated by `Authorization: Bearer <token>` (not session/cookie auth -- these views are CSRF-exempt, since there's no session cookie for CSRF to protect). A missing or invalid token is 401 before anything else is checked, including before the HTTP method is validated.
+- These views call the same `services.py` functions the HTML views already use for validation -- do not duplicate that logic a second time.
+- `get_cve_detail` and `search_cves` return cached KEV + cached NVD/CVSS data only; they never trigger a live NVD fetch (that stays governed by the existing app-wide NVD throttle, shared with human dashboard traffic).
+- `add_to_watchlist` only accepts a JSON body (or no body at all) for the optional `note`; a non-JSON body with data is a 400, not a silent drop of the note.
 
 **Agent Skill**
 - The triage variant: it reasons over the *results* of `check_asset_exposure`, `list_watchlist`, and `get_cve_detail` and drafts a prioritized summary. It does not fetch data itself — all data access goes through the MCP tools.
 
 ### Deployment
-Three separate OS processes on the same box, none talking REST to each other:
-- Django (port 8000, existing WSGI app).
-- MCP server: no port, spawned as a stdio subprocess by whatever runs it (same pattern as a Claude Code MCP registration), bootstraps Django/ORM independently.
-- Streamlit dashboard: its own process, port 8501 by default, also bootstraps Django/ORM independently. If it needs to be reachable off-box, that is a separate firewall/VLAN pass rule — don't assume it inherits Django's exposure.
+Two machines, talking REST over HTTPS -- this is new, and different from how the rest of this project is built:
+- Django: deployed publicly on the class-provided server (confirmed `https://`). Serves the dashboard (`/`) and the new `/api/` JSON layer the MCP server calls. This is the only process with direct DB access.
+- MCP server: runs on Chase's personal dev machine, spawned as a stdio subprocess by Claude Code (same registration pattern as any local MCP server). No DB access, no Django import -- a pure HTTP client against the deployed Django app's `/api/` endpoints, over HTTPS, with the agent's token as a Bearer header. `THREATINTEL_API_BASE_URL` env var sets the base URL.
 
 ### Names to verify before relying on them (report any that differ)
 The exact field name(s) on `CallToolResult` for error signaling in the installed `mcp==1.30.0` (confirm with `python3 -c "from mcp.types import CallToolResult; print(CallToolResult.model_fields.keys())"` before trusting `result.isError` in a test). The CSP constants, the admin URL names, and the exact wording of Django's login error, same as before.
 
 ### Open decisions (do not guess, ask)
-Anything about the MCP server or dashboard not pinned by an existing test or by this file. Whether/how the dashboard gets exposed beyond localhost is explicitly open.
+Anything about the MCP server or dashboard not pinned by an existing test or by this file.

@@ -49,8 +49,10 @@ def hrefs(content):
 def three(seed, kev_entry):
     seed([kev_entry(cveID=i, vendorProject="Acme", product="Widget") for i in (ID1, ID2, ID3)])
 
+
 def asset_rows(user):
     return sorted(Asset.objects.filter(user=user).values_list("vendor_project", "product"))
+
 
 # ---------- dashboard ----------
 
@@ -112,6 +114,14 @@ def test_kev_text_is_html_escaped(client, seed, kev_entry, fetchers, path):
     seed([kev_entry(cveID=ID1, vulnerabilityName=PAYLOAD, shortDescription=PAYLOAD, product=PAYLOAD)])
     content = client.get(path).content
     assert PAYLOAD.encode() not in content and ESCAPED in content
+
+
+def test_dashboard_is_never_cached(client, alice):
+    # The merged dashboard shows per-user watchlist/exposure data when
+    # logged in, so it can't be cached the way a purely public page could.
+    # Unconditional, not varied by auth state, to keep this simple.
+    assert "no-store" in client.get("/").headers.get("Cache-Control", "")
+    assert "no-store" in alice.get("/").headers.get("Cache-Control", "")
 
 
 # ---------- detail page and NVD enrichment ----------
@@ -261,12 +271,24 @@ def test_nvd_lookups_are_limited_to_five_per_thirty_seconds_app_wide(alice, bob,
 
 # ---------- login gate ----------
 
-@pytest.mark.parametrize("path", ["/watchlist/", f"/watch/{ID1}/edit/"])
-def test_gated_pages_redirect_anonymous_users_to_login_with_next(client, three, path):
+def test_watch_edit_redirects_anonymous_users_to_login_with_next(client, three):
+    path = f"/watch/{ID1}/edit/"
     response = client.get(path)
     location = urlparse(response["Location"])
     assert response.status_code == 302 and location.path == LOGIN
     assert parse_qs(location.query)["next"] == [path]
+
+
+def test_watchlist_url_redirects_to_the_dashboard_for_anonymous_users(client):
+    response = client.get("/watchlist/")
+    assert response.status_code == 302
+    assert urlparse(response["Location"]).path == "/"
+
+
+def test_watchlist_url_redirects_to_the_dashboard_when_logged_in(alice):
+    response = alice.get("/watchlist/")
+    assert response.status_code == 302
+    assert urlparse(response["Location"]).path == "/"
 
 
 @pytest.mark.parametrize("path", [f"/watch/{ID1}/add/", f"/watch/{ID1}/edit/", f"/watch/{ID1}/delete/", "/refresh/"])
@@ -281,7 +303,7 @@ def test_mutating_routes_reject_get(alice, three, path):
     assert alice.get(path).status_code == 405
 
 
-# ---------- watchlist ----------
+# ---------- watch add ----------
 
 def test_watch_add_creates_a_row_for_the_logged_in_user_only(alice, bob, three):
     assert alice.post(f"/watch/{ID1}/add/").status_code == 302
@@ -306,28 +328,63 @@ def test_watch_add_unknown_or_malformed_id_is_404(alice, three, cve):
     assert watch_rows() == []
 
 
-def test_watchlist_shows_only_the_current_users_watches(alice, bob, three):
-    watch(alice.user, ID1)
-    watch(bob.user, ID2)
-    assert cve_ids_in(alice.get("/watchlist/").content) == {ID1.encode()}
+# ---------- dashboard: your watchlist and exposures (logged in) ----------
+
+def test_dashboard_shows_only_your_own_watch_notes(alice, bob, three):
+    watch(alice.user, ID1, note="alice-note-xyz")
+    watch(bob.user, ID2, note="bob-note-xyz")
+    content = alice.get("/").content
+    assert b"alice-note-xyz" in content
+    assert b"bob-note-xyz" not in content
 
 
-def test_watchlist_loads_for_a_user_with_no_watches(alice):
-    assert alice.get("/watchlist/").status_code == 200
+def test_dashboard_loads_for_a_user_with_no_watches(alice):
+    assert alice.get("/").status_code == 200
 
 
-def test_watchlist_escapes_notes(alice, three):
+def test_dashboard_escapes_watch_notes(alice, three):
     watch(alice.user, ID1, note="<i>note-payload</i>")
-    content = alice.get("/watchlist/").content
+    content = alice.get("/").content
     assert b"<i>note-payload</i>" not in content and b"&lt;i&gt;note-payload&lt;/i&gt;" in content
 
 
-def test_watchlist_delete_button_opens_a_modal_holding_a_post_form(alice, three):
+def test_dashboard_watch_delete_button_opens_a_modal_holding_a_post_form(alice, three):
     watch(alice.user, ID1)
-    content = alice.get("/watchlist/").content
+    content = alice.get("/").content
     assert b'data-bs-toggle="modal"' in content and b'class="modal' in content
     target = f"/watch/{ID1}/delete/".encode()
     assert any(target in f and b"post" in f.lower() for f in form_tags(content))
+
+
+def test_dashboard_shows_your_exposures_when_a_matching_asset_exists(alice, seed, kev_entry):
+    seed([kev_entry(cveID=ID1, vendorProject="Acme", product="Widget")])
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+
+    content = alice.get("/").content
+
+    # "exposure" is the word I've chosen to pin as the feature's contract,
+    # same way "already"/"unavailable" are pinned elsewhere -- change the
+    # wording if you like, just keep it consistent with this assertion.
+    assert b"exposure" in content.lower()
+    assert ID1.encode() in content
+
+
+def test_anonymous_dashboard_never_shows_an_exposures_section(client, seed, kev_entry):
+    seed([kev_entry(cveID=ID1, vendorProject="Acme", product="Widget")])
+
+    content = client.get("/").content
+
+    assert b"exposure" not in content.lower()
+
+
+def test_dashboard_exposures_are_scoped_to_your_own_assets(alice, bob, seed, kev_entry):
+    seed([kev_entry(cveID=ID1, vendorProject="Acme", product="Widget")])
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    # bob has no asset at all, let alone a matching one
+
+    content = bob.get("/").content
+
+    assert b"exposure" not in content.lower()
 
 
 def test_base_template_loads_bootstrap_css_and_js(client):
@@ -486,6 +543,7 @@ def test_dashboard_pagination_links_do_not_break_out_on_a_hostile_query(client, 
     assert b"<i id=zq>" not in content
     assert b"page=2" in content
 
+
 # ---------- assets ----------
 
 def test_gated_asset_list_redirects_anonymous_users_to_login_with_next(client):
@@ -553,13 +611,13 @@ def test_other_users_cannot_delete_my_asset(alice, bob):
     assert bob.post(f"/assets/{pk}/delete/").status_code == 404
     assert Asset.objects.count() == 1
 
+
 def test_asset_add_duplicate_is_still_caught_with_different_capitalization(alice):
     alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
     response = alice.post("/assets/add/", {"vendor_project": "acme", "product": "widget"}, follow=True)
     assert response.status_code == 200 and b"already" in response.content.lower()
     assert Asset.objects.filter(user=alice.user).count() == 1
 
-# ---------- Account / AgentToken page ----------
 
 # ---------- Account / AgentToken page ----------
 

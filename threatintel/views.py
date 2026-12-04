@@ -92,6 +92,8 @@ def register(request):
     return render(request, "registration/register.html", {"form": form})
 
 
+# Never cached: when signed in it carries that user's own watches and exposures
+@never_cache
 def dashboard(request):
     q = request.GET.get("q", "").strip()
     # Bounded before it reaches the database (SQLite rejects huge LIKE patterns)
@@ -104,7 +106,14 @@ def dashboard(request):
         rows = rows.filter(Q(cve_id__icontains=q) | Q(vendor__icontains=q) | Q(product__icontains=q))
     # get_page never raises: bad values give page 1, out-of-range the last page
     page = Paginator(rows, PAGE_SIZE).get_page(request.GET.get("page"))
-    return render(request, "dashboard.html", {"page": page, "q": q})
+    context = {"page": page, "q": q}
+    if request.user.is_authenticated:
+        # Both scoped to request.user only
+        context["watches"] = (
+            Watch.objects.filter(user=request.user).select_related("vulnerability").order_by("-created")
+        )
+        context["exposures"] = services.exposure_for_user(request.user).order_by("-date_added", "cve_id")
+    return render(request, "dashboard.html", context)
 
 
 def about(request):
@@ -143,10 +152,9 @@ def detail(request, cve_id):
 
 
 @never_cache
-@login_required
 def watchlist(request):
-    watches = Watch.objects.filter(user=request.user).select_related("vulnerability").order_by("-created")
-    return render(request, "watchlist.html", {"watches": watches})
+    # The watchlist now lives on the dashboard; the old URL just points there
+    return redirect("dashboard")
 
 
 @login_required
@@ -158,7 +166,7 @@ def watch_add(request, cve_id):
     _, created = Watch.objects.get_or_create(user=request.user, vulnerability=vuln)
     if not created:
         messages.info(request, f"You are already watching {vuln.cve_id}.")
-    return redirect("watchlist")
+    return redirect("dashboard")
 
 
 @never_cache
@@ -171,7 +179,7 @@ def watch_edit(request, cve_id):
         form = WatchNoteForm(request.POST, instance=watch)
         if form.is_valid():
             form.save()
-            return redirect("watchlist")
+            return redirect("dashboard")
     else:
         form = WatchNoteForm(instance=watch)
     return render(request, "watch_edit.html", {"form": form, "watch": watch})
@@ -182,7 +190,7 @@ def watch_edit(request, cve_id):
 def watch_delete(request, cve_id):
     # Deletes the watch only, never the vulnerability
     get_object_or_404(Watch, user=request.user, vulnerability__cve_id=cve_id).delete()
-    return redirect("watchlist")
+    return redirect("dashboard")
 
 
 def render_assets(request, form):

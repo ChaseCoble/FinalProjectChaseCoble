@@ -6,9 +6,9 @@ import logging
 import re
 
 import pytest
-from django.test import Client
+from django.test import Client, override_settings
 
-from threatintel.models import Vulnerability, Watch
+from threatintel.models import Vulnerability, Watch, Asset
 
 pytestmark = pytest.mark.django_db
 
@@ -64,10 +64,11 @@ def test_anonymous_forms_carry_a_csrf_token(client, path):
     assert forms and all(b"csrfmiddlewaretoken" in f for f in forms)
 
 
-@pytest.mark.parametrize("path", ["/", "/watchlist/", f"/watch/{ID1}/edit/", f"/cve/{ID1}/"])
+@pytest.mark.parametrize("path", ["/","/assets/", f"/watch/{ID1}/edit/", f"/cve/{ID1}/"])
 def test_signed_in_forms_carry_a_csrf_token(make_client, three, fetchers, path):
     c = make_client("alice")
     make_watch(c.user, note="n")
+    Asset.objects.create(user=c.user, vendor_project="Acme", product="Widget")
     forms = post_forms(c.get(path).content)
     assert forms and all(b"csrfmiddlewaretoken" in f for f in forms)
 
