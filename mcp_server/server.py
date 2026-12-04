@@ -56,7 +56,10 @@ def api_request(token, method, path, body=None):
     # Blocking; tools run it in a worker thread so the event loop stays free.
     # The token only ever goes into the X-Agent-Token header, never a URL,
     # an error message or a log line.
-    headers = {"X-Agent-Token": token, "Accept": "application/json"}
+    headers = {
+        "X-Agent-Token": token, 
+        "User-Agent": "threatintel-mcp/1.0",
+        "Accept": "application/json"}
     if PROXY_USER and PROXY_PASS:
         credentials = base64.b64encode(f"{PROXY_USER}:{PROXY_PASS}".encode()).decode()
         headers["Authorization"] = f"Basic {credentials}"
