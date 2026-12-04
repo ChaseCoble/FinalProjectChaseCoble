@@ -37,15 +37,15 @@ class RedactedToken(str):
 def api_token_required(view):
     # Applied outside the method check, so an unauthenticated caller gets 401
     # and learns nothing about which methods an endpoint takes.
-    # Identity comes only from an "Authorization: Bearer <token>" header,
-    # never from the session cookie. That is what makes csrf_exempt safe on
-    # these views: a browser attaches cookies to a cross-site request, but
-    # never this header. The token is never logged.
+    # Identity comes only from the "X-Agent-Token: <token>" header, never
+    # from the session cookie. That is what makes csrf_exempt safe on these
+    # views: a browser attaches cookies to a cross-site request, but can't
+    # add a custom header to one without a CORS preflight, and no CORS is
+    # configured. The token is never logged.
     @functools.wraps(view)
     def wrapper(request, *args, **kwargs):
-        scheme, _, token = request.META.get("HTTP_AUTHORIZATION", "").partition(" ")
-        token = RedactedToken(token)
-        user = services.resolve_agent_token(token) if scheme == "Bearer" else None
+        token = RedactedToken(request.META.get("HTTP_X_AGENT_TOKEN", ""))
+        user = services.resolve_agent_token(token)
         if user is None:
             response = error("invalid token", 401)
             response["WWW-Authenticate"] = "Bearer"

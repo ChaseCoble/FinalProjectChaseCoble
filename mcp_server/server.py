@@ -3,6 +3,7 @@
 # Final Project
 
 import asyncio
+import base64
 import functools
 import inspect
 import json
@@ -17,7 +18,7 @@ from mcp.types import CallToolResult, TextContent
 
 # The MCP server has no database access of its own: every tool calls the
 # deployed Django app's /api/ endpoints over HTTP, with the caller's token
-# as a Bearer header. The Django app resolves the token and scopes the data.
+# in an X-Agent-Token header. The Django app resolves the token and scopes the data.
 API_BASE_URL = os.environ.get("THREATINTEL_API_BASE_URL", "").rstrip("/")
 # The token is a bearer secret sent on every call, so it only ever goes over
 # https://. Plain http:// is allowed for localhost only (the test suite's
@@ -28,6 +29,11 @@ if not (_base.scheme == "https" or (_base.scheme == "http" and _base.hostname in
     sys.exit("THREATINTEL_API_BASE_URL must be an https:// URL (http:// only for localhost or 127.0.0.1)")
 
 HTTP_TIMEOUT_SECONDS = 10
+
+# Optional Basic Auth for a proxy in front of the Django app: sent only when
+# both are set, otherwise requests go without it. Never logged.
+PROXY_USER = os.environ.get("THREATINTEL_PROXY_USER")
+PROXY_PASS = os.environ.get("THREATINTEL_PROXY_PASS")
 
 mcp = FastMCP("threatintel")
 
@@ -48,9 +54,12 @@ OPENER = urllib.request.build_opener(NoRedirects)
 
 def api_request(token, method, path, body=None):
     # Blocking; tools run it in a worker thread so the event loop stays free.
-    # The token only ever goes into the Authorization header, never a URL,
+    # The token only ever goes into the X-Agent-Token header, never a URL,
     # an error message or a log line.
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    headers = {"X-Agent-Token": token, "Accept": "application/json"}
+    if PROXY_USER and PROXY_PASS:
+        credentials = base64.b64encode(f"{PROXY_USER}:{PROXY_PASS}".encode()).decode()
+        headers["Authorization"] = f"Basic {credentials}"
     data = None
     if body is not None:
         data = json.dumps(body).encode()
