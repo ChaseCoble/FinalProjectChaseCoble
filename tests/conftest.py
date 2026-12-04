@@ -231,3 +231,7 @@ def alice(make_client):
 @pytest.fixture
 def bob(make_client):
     return make_client("bob")
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"

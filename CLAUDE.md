@@ -1,4 +1,3 @@
-cat > CLAUDE.md << 'CLAUDEMD_EOF'
 # CLAUDE.md
 
 Standing instructions for Claude Code in this repository. Read the whole file before acting.
@@ -60,8 +59,9 @@ This is the capstone extension of the pentested Mini Project 6 Django app (same 
 ### New this term — what the tests pin
 
 **`AgentToken`**
-- One-to-one with `User`. Opaque token string. Auto-minted via a `post_save` signal fired on user creation — not a separate provisioning step. Creating a user spawns the token; the user is expected to retrieve it and hand it to their agent.
-- Viewable only by its owner, via an authenticated account page.
+- One-to-one with `User`, `on_delete=CASCADE`. Only a sha256 hash of the token is stored (`token_hash`, 64 hex chars) — never the plaintext. Auto-minted via a `post_save` signal fired on user creation.
+- The plaintext exists only transiently (`user.agent_token_plaintext`, an in-memory attribute, never persisted) and is shown exactly once, flashed via Django messages, at mint time (registration) or regeneration (`/account/regenerate-token/`, POST-only, login-required). There is no way to view an existing token again — losing it means regenerating, which invalidates the old one immediately.
+- `services.hash_agent_token(plaintext)` / `services.mint_agent_token(user)` / `services.resolve_agent_token(token)` are the only places that touch this — do not add a second way to read or compare a token.
 
 **`Asset`**
 - Fields: `vendor_project`, `product` only (matches KEV's own raw field names — deliberately flat and minimal). One list per user.
@@ -87,4 +87,3 @@ The exact field name(s) on `CallToolResult` for error signaling in the installed
 
 ### Open decisions (do not guess, ask)
 Anything about the MCP server or dashboard not pinned by an existing test or by this file. Whether/how the dashboard gets exposed beyond localhost is explicitly open.
-CLAUDEMD_EOF

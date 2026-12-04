@@ -20,12 +20,6 @@ EXPECTED_TOOL_NAMES = {
     "check_asset_exposure",
 }
 
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
-
-
 def _server_params():
     return StdioServerParameters(
         command=sys.executable,

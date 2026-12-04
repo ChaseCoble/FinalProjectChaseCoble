@@ -170,7 +170,7 @@ CSRF_COOKIE_SECURE = env_flag('DJANGO_SECURE_COOKIES')
 SECURE_HSTS_SECONDS = int(os.environ.get('DJANGO_HSTS_SECONDS', '0'))
 SECURE_REFERRER_POLICY = 'same-origin'
 SECURE_CROSS_ORIGIN_OPENER_POLICY = 'same-origin'
-
+MESSAGE_STORAGE = "django.contrib.messages.storage.session.SessionStorage"
 # Strict CSP: no inline script or style anywhere, so templates load only static files
 SECURE_CSP = {
     'default-src': [CSP.SELF],
