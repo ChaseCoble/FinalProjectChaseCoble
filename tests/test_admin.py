@@ -10,7 +10,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client
 from django.urls import reverse
 
-from threatintel.models import Vulnerability, Watch
+from threatintel.models import Vulnerability, Watch, Asset, AgentToken
 
 pytestmark = pytest.mark.django_db
 
@@ -166,3 +166,24 @@ def test_site_login_failures_also_lock_the_admin_login(client, clock):
         client.post("/accounts/login/", {"username": "root", "password": "wrong-pass-999"})
     response = client.post(reverse("admin:login"), {"username": "root", "password": PW, "next": reverse("admin:index")})
     assert response.status_code == 429
+
+def test_asset_is_registered_in_admin():
+    assert Asset in admin.site._registry
+
+
+def test_agent_token_is_registered_in_admin():
+    assert AgentToken in admin.site._registry
+
+
+def test_agent_token_admin_disallows_add():
+    # AgentToken only ever holds a hash; there's no legitimate way to
+    # hand-create one through the admin that produces a usable token.
+    model_admin = admin.site._registry[AgentToken]
+    assert model_admin.has_add_permission(request=None) is False
+
+
+def test_agent_token_admin_disallows_change():
+    # Editing a stored hash by hand has no legitimate use and risks
+    # silently corrupting it into something that validates incorrectly.
+    model_admin = admin.site._registry[AgentToken]
+    assert model_admin.has_change_permission(request=None) is False

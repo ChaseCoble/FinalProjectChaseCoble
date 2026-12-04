@@ -4,7 +4,7 @@
 
 from django.contrib import admin
 
-from threatintel.models import Vulnerability, Watch
+from threatintel.models import AgentToken, Asset, Vulnerability, Watch
 
 NVD_FIELDS = (
     "nvd_status", "nvd_published", "nvd_last_modified", "cvss_score", "cvss_version",
@@ -32,3 +32,16 @@ class WatchAdmin(admin.ModelAdmin):
     list_display = ("user", "vulnerability", "created")
     # Search boxes instead of dropdowns, which would list the whole catalogue
     raw_id_fields = ("user", "vulnerability")
+
+
+admin.site.register(Asset)
+
+
+@admin.register(AgentToken)
+class AgentTokenAdmin(admin.ModelAdmin):
+    # Only a hash is stored, so a hand-made or hand-edited row can never be a usable token
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

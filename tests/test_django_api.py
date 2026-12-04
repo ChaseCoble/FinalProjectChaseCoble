@@ -24,7 +24,7 @@ def make_user(username="alice"):
 
 
 def auth(token):
-    return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+    return {"HTTP_X_AGENT_TOKEN": token}
 
 
 @pytest.fixture

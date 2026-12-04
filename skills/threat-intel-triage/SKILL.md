@@ -1,4 +1,4 @@
----
+
 name: threat-intel-triage
 description: Use when the user asks to triage, prioritize, or review their exposed vulnerabilities from the Threat Intel Aggregator (e.g. "what should I fix first", "triage my exposures", "what's my risk right now"). Requires the threat-intel-aggregator MCP server to be connected.
 ---
