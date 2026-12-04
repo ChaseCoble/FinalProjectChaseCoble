@@ -10,6 +10,7 @@ from django.contrib.auth import views as auth_views
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
 from django.core.paginator import Paginator
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import Http404, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
@@ -18,8 +19,8 @@ from django.views.decorators.http import require_http_methods, require_POST
 
 from threatintel import services, throttle
 from threatintel.fetch import FetchError
-from threatintel.forms import WatchNoteForm
-from threatintel.models import Vulnerability, Watch
+from threatintel.forms import AssetForm, WatchNoteForm
+from threatintel.models import Asset, Vulnerability, Watch
 from threatintel.nvd_cache import nvd_is_stale
 from threatintel.sources import parse_kev, parse_nvd, validate_cve_id
 
@@ -179,6 +180,43 @@ def watch_delete(request, cve_id):
     # Deletes the watch only, never the vulnerability
     get_object_or_404(Watch, user=request.user, vulnerability__cve_id=cve_id).delete()
     return redirect("watchlist")
+
+
+def render_assets(request, form):
+    assets = Asset.objects.filter(user=request.user).order_by("vendor_project", "product")
+    return render(request, "assets.html", {"assets": assets, "form": form})
+
+
+@never_cache
+@login_required
+def asset_list(request):
+    return render_assets(request, AssetForm())
+
+
+@never_cache
+@login_required
+@require_POST
+def asset_add(request):
+    form = AssetForm(request.POST)
+    if not form.is_valid():
+        return render_assets(request, form)
+    # Owner comes from the session, never from posted data. The case-insensitive
+    # unique constraint decides what counts as a duplicate, so there is no
+    # separate check that a concurrent request could slip past.
+    try:
+        with transaction.atomic():
+            Asset.objects.create(user=request.user, **form.cleaned_data)
+    except IntegrityError:
+        messages.info(request, "You are already tracking that vendor and product.")
+    return redirect("asset_list")
+
+
+@login_required
+@require_POST
+def asset_delete(request, pk):
+    # Scoped to request.user: someone else's asset is a plain 404
+    get_object_or_404(Asset, user=request.user, pk=pk).delete()
+    return redirect("asset_list")
 
 
 @login_required

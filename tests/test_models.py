@@ -1,6 +1,6 @@
 # INF601 - Advanced Programming in Python
 # Chase Coble
-# Mini Project 6
+# Final Project
 
 import logging
 from datetime import date, datetime, timedelta, timezone
@@ -10,8 +10,8 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
-from threatintel.models import Vulnerability, Watch
-from threatintel.services import save_nvd, upsert_kev
+from threatintel.models import Vulnerability, Watch, Asset
+from threatintel.services import save_nvd, upsert_kev, exposure_for_user
 from threatintel.sources import parse_kev
 
 pytestmark = pytest.mark.django_db
@@ -31,6 +31,15 @@ NVD_FIELDS = (
 
 def make_user(name="alice"):
     return get_user_model().objects.create_user(username=name, password="test-pass-123")
+
+def asset_fields(**overrides):
+    fields = dict(vendor_project="Acme", product="Widget")
+    fields.update(overrides)
+    return fields
+
+
+def make_asset(user, **overrides):
+    return Asset.objects.create(user=user, **asset_fields(**overrides))
 
 
 def vuln_fields(**overrides):
@@ -315,3 +324,169 @@ def test_save_nvd_rejects_a_timezone_naive_clock_value(kev_entry):
     with pytest.raises(ValueError):
         save_nvd(nvd_result(), datetime(2099, 6, 1, 12, 0))
     assert Vulnerability.objects.get().nvd_fetched_at is None
+
+# ---------- Asset ----------
+
+def test_asset_links_a_user():
+    assert Asset._meta.get_field("user").related_model is get_user_model()
+
+
+def test_asset_has_vendor_project_and_product_fields():
+    asset = make_asset(make_user())
+    asset.refresh_from_db()
+    assert asset.vendor_project == "Acme"
+    assert asset.product == "Widget"
+
+
+def test_asset_pair_is_unique_per_user():
+    user = make_user()
+    make_asset(user)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        make_asset(user)
+    assert Asset.objects.count() == 1
+
+
+def test_different_users_can_track_the_same_vendor_project_and_product():
+    # positive control: uniqueness is scoped to the user, not global
+    make_asset(make_user("alice"))
+    make_asset(make_user("bob"))
+    assert Asset.objects.count() == 2
+
+
+def test_one_user_can_track_different_vendor_projects_and_products():
+    user = make_user()
+    make_asset(user, vendor_project="Acme", product="Widget")
+    make_asset(user, vendor_project="Acme", product="Gizmo")
+    assert Asset.objects.count() == 2
+
+
+def test_deleting_a_user_deletes_their_assets_only():
+    alice, bob = make_user("alice"), make_user("bob")
+    make_asset(alice)
+    make_asset(bob)
+    alice.delete()
+    assert [a.user.username for a in Asset.objects.all()] == ["bob"]
+
+def test_asset_pair_is_unique_per_user_case_insensitively():
+    user = make_user()
+    make_asset(user, vendor_project="Acme", product="Widget")
+    with pytest.raises(IntegrityError), transaction.atomic():
+        make_asset(user, vendor_project="acme", product="widget")
+    assert Asset.objects.count() == 1
+
+# ---------- asset exposure ----------
+
+def test_exposure_matches_an_asset_to_a_vulnerability_with_the_same_vendor_and_product(kev_entry):
+    user = make_user()
+    make_asset(user, vendor_project="Acme", product="Widget")
+    upsert_kev(rows_for(kev_entry, vendorProject="Acme", product="Widget"))
+    assert [v.cve_id for v in exposure_for_user(user)] == ["CVE-2099-0001"]
+
+
+def test_exposure_excludes_a_vulnerability_that_does_not_match_any_asset(kev_entry):
+    user = make_user()
+    make_asset(user, vendor_project="Acme", product="Widget")
+    upsert_kev(rows_for(kev_entry, vendorProject="Globex", product="Gadget"))
+    assert list(exposure_for_user(user)) == []
+
+
+def test_exposure_is_case_insensitive_on_vendor_and_product(kev_entry):
+    user = make_user()
+    make_asset(user, vendor_project="acme", product="widget")
+    upsert_kev(rows_for(kev_entry, vendorProject="Acme", product="Widget"))
+    assert len(list(exposure_for_user(user))) == 1
+
+
+def test_exposure_only_considers_the_given_users_own_assets(kev_entry):
+    alice, bob = make_user("alice"), make_user("bob")
+    make_asset(bob, vendor_project="Acme", product="Widget")
+    upsert_kev(rows_for(kev_entry, vendorProject="Acme", product="Widget"))
+    assert list(exposure_for_user(alice)) == []
+    assert len(list(exposure_for_user(bob))) == 1
+
+
+def test_exposure_for_a_user_with_no_assets_is_empty():
+    assert list(exposure_for_user(make_user())) == []
+
+
+def test_exposure_covers_each_of_a_users_several_assets(kev_entry):
+    user = make_user()
+    make_asset(user, vendor_project="Acme", product="Widget")
+    make_asset(user, vendor_project="Globex", product="Gadget")
+    upsert_kev(parse_kev({"vulnerabilities": [
+        kev_entry(cveID="CVE-2099-0001", vendorProject="Acme", product="Widget"),
+        kev_entry(cveID="CVE-2099-0002", vendorProject="Globex", product="Gadget"),
+    ]}))
+    assert sorted(v.cve_id for v in exposure_for_user(user)) == ["CVE-2099-0001", "CVE-2099-0002"]
+
+# ---------- AgentToken ----------
+
+def test_creating_a_user_mints_an_agent_token():
+    alice = User.objects.create_user(username="alice", password="x")
+
+    assert AgentToken.objects.filter(user=alice).count() == 1
+
+
+def test_agent_token_is_a_real_opaque_string():
+    alice = User.objects.create_user(username="alice", password="x")
+    token = AgentToken.objects.get(user=alice).token
+
+    assert isinstance(token, str)
+    assert len(token) >= 32
+
+
+def test_two_users_get_two_different_tokens():
+    alice = User.objects.create_user(username="alice", password="x")
+    bob = User.objects.create_user(username="bob", password="x")
+
+    assert (
+        AgentToken.objects.get(user=alice).token
+        != AgentToken.objects.get(user=bob).token
+    )
+
+
+def test_many_tokens_minted_in_a_row_are_all_distinct():
+    # A collision here is an account-takeover bug, not a cosmetic one --
+    # worth checking in bulk, not just pairwise.
+    tokens = [
+        AgentToken.objects.get(
+            user=User.objects.create_user(username=f"user{i}", password="x")
+        ).token
+        for i in range(20)
+    ]
+
+    assert len(set(tokens)) == 20
+
+
+def test_agent_token_is_not_derived_from_username_or_pk():
+    alice = User.objects.create_user(username="alice", password="x")
+    token = AgentToken.objects.get(user=alice).token
+
+    assert "alice" not in token
+    assert str(alice.pk) not in token
+
+
+def test_updating_a_user_does_not_mint_a_second_token():
+    alice = User.objects.create_user(username="alice", password="x")
+    original_token = AgentToken.objects.get(user=alice).token
+
+    alice.email = "alice@example.com"
+    alice.save()
+
+    assert AgentToken.objects.filter(user=alice).count() == 1
+    assert AgentToken.objects.get(user=alice).token == original_token
+
+
+def test_deleting_a_user_deletes_their_agent_token():
+    alice = User.objects.create_user(username="alice", password="x")
+
+    alice.delete()
+
+    assert AgentToken.objects.count() == 0
+
+
+def test_a_user_cannot_have_a_second_agent_token():
+    alice = User.objects.create_user(username="alice", password="x")
+
+    with pytest.raises(IntegrityError), transaction.atomic():
+        AgentToken.objects.create(user=alice, token="whatever-else")

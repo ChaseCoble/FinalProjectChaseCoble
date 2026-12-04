@@ -1,6 +1,6 @@
 # INF601 - Advanced Programming in Python
 # Chase Coble
-# Mini Project 6
+# Final Project
 
 import re
 from datetime import timedelta
@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from threatintel.fetch import FetchError
-from threatintel.models import Vulnerability, Watch
+from threatintel.models import Vulnerability, Watch, Asset
 
 pytestmark = pytest.mark.django_db
 
@@ -48,6 +48,8 @@ def hrefs(content):
 def three(seed, kev_entry):
     seed([kev_entry(cveID=i, vendorProject="Acme", product="Widget") for i in (ID1, ID2, ID3)])
 
+def asset_rows(user):
+    return sorted(Asset.objects.filter(user=user).values_list("vendor_project", "product"))
 
 # ---------- dashboard ----------
 
@@ -482,3 +484,126 @@ def test_dashboard_pagination_links_do_not_break_out_on_a_hostile_query(client, 
     content = client.get("/", {"q": marker}).content
     assert b"<i id=zq>" not in content
     assert b"page=2" in content
+
+# ---------- assets ----------
+
+def test_gated_asset_list_redirects_anonymous_users_to_login_with_next(client):
+    response = client.get("/assets/")
+    location = urlparse(response["Location"])
+    assert response.status_code == 302 and location.path == LOGIN
+    assert parse_qs(location.query)["next"] == ["/assets/"]
+
+
+def test_gated_asset_add_redirects_anonymous_and_changes_nothing(client):
+    response = client.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    assert response.status_code == 302 and urlparse(response["Location"]).path == LOGIN
+    assert Asset.objects.count() == 0
+
+
+def test_asset_add_rejects_get(alice):
+    assert alice.get("/assets/add/").status_code == 405
+
+
+def test_asset_add_creates_a_row_for_the_logged_in_user_only(alice):
+    response = alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    assert response.status_code == 302
+    assert asset_rows(alice.user) == [("Acme", "Widget")]
+
+
+def test_asset_add_ignores_a_user_id_in_the_form(alice, bob):
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget", "user": bob.user.pk})
+    assert Asset.objects.filter(user=bob.user).count() == 0
+
+
+def test_asset_add_duplicate_makes_no_second_row_and_says_so(alice):
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    response = alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"}, follow=True)
+    assert response.status_code == 200 and b"already" in response.content.lower()
+    assert Asset.objects.filter(user=alice.user).count() == 1
+
+
+@pytest.mark.parametrize("vendor_project, product", [("", "Widget"), ("Acme", ""), ("", "")])
+def test_asset_add_rejects_blank_fields(alice, vendor_project, product):
+    alice.post("/assets/add/", {"vendor_project": vendor_project, "product": product})
+    assert Asset.objects.count() == 0
+
+
+def test_asset_list_shows_only_the_current_users_assets(alice, bob):
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    bob.post("/assets/add/", {"vendor_project": "Globex", "product": "Gadget"})
+    content = alice.get("/assets/").content
+    assert b"Acme" in content and b"Globex" not in content
+
+
+def test_asset_list_loads_for_a_user_with_no_assets(alice):
+    assert alice.get("/assets/").status_code == 200
+
+
+def test_asset_delete_removes_only_my_row(alice):
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    pk = Asset.objects.get(user=alice.user).pk
+    assert alice.post(f"/assets/{pk}/delete/").status_code == 302
+    assert Asset.objects.count() == 0
+
+
+def test_other_users_cannot_delete_my_asset(alice, bob):
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    pk = Asset.objects.get(user=alice.user).pk
+    assert bob.post(f"/assets/{pk}/delete/").status_code == 404
+    assert Asset.objects.count() == 1
+
+def test_asset_add_duplicate_is_still_caught_with_different_capitalization(alice):
+    alice.post("/assets/add/", {"vendor_project": "Acme", "product": "Widget"})
+    response = alice.post("/assets/add/", {"vendor_project": "acme", "product": "widget"}, follow=True)
+    assert response.status_code == 200 and b"already" in response.content.lower()
+    assert Asset.objects.filter(user=alice.user).count() == 1
+
+# ---------- Account / AgentToken page ----------
+
+ACCOUNT = "/account/"
+
+
+def test_account_page_requires_login(client):
+    response = client.get(ACCOUNT)
+
+    assert response.status_code == 302
+    assert response.url == f"{LOGIN}?next={ACCOUNT}"
+
+
+def test_account_page_shows_your_own_token(alice):
+    token = AgentToken.objects.get(user__username="alice").token
+
+    response = alice.get(ACCOUNT)
+
+    assert response.status_code == 200
+    assert token in response.content.decode()
+
+
+def test_account_page_never_shows_someone_elses_token(alice, bob):
+    bob_token = AgentToken.objects.get(user__username="bob").token
+
+    response = alice.get(ACCOUNT)
+
+    assert bob_token not in response.content.decode()
+
+
+def test_account_page_is_never_cached(alice):
+    # Same reasoning as /watchlist/'s never_cache -- arguably more so,
+    # since this page's whole content is a secret. Flagging this as new,
+    # not something you confirmed earlier: drop it if you don't want it.
+    response = alice.get(ACCOUNT)
+
+    assert "no-store" in response.headers.get("Cache-Control", "")
+
+
+def test_registering_cannot_set_a_custom_token(client):
+    client.post("/accounts/register/", {
+        "username": "carol",
+        "password1": "a-very-strong-pw-294",
+        "password2": "a-very-strong-pw-294",
+        "token": "haha-i-chose-this",
+    })
+
+    carol = User.objects.get(username="carol")
+
+    assert AgentToken.objects.get(user=carol).token != "haha-i-chose-this"

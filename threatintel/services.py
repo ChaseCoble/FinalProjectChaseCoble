@@ -6,9 +6,10 @@ import logging
 from datetime import date, datetime, timezone
 
 from django.db import transaction
+from django.db.models import Q
 
 from threatintel.fetch import fetch_kev, fetch_nvd  # noqa: F401 (callers use services.fetch_*)
-from threatintel.models import Vulnerability
+from threatintel.models import Asset, Vulnerability
 
 logger = logging.getLogger(__name__)
 
@@ -46,3 +47,13 @@ def save_nvd(result, now):
     fields = {field: result[field] for field in NVD_FIELDS}
     # filter().update() writes nothing for an unknown CVE
     Vulnerability.objects.filter(cve_id=result["cve_id"]).update(nvd_fetched_at=now, **fields)
+
+
+def exposure_for_user(user):
+    # One case-insensitive vendor+product condition per asset, ORed; only this user's assets
+    match = Q()
+    for asset in Asset.objects.filter(user=user):
+        match |= Q(vendor__iexact=asset.vendor_project, product__iexact=asset.product)
+    if not match:
+        return Vulnerability.objects.none()
+    return Vulnerability.objects.filter(match)

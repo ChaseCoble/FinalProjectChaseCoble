@@ -5,6 +5,7 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models.functions import Lower
 
 from threatintel.sources import validate_cve_id
 
@@ -58,4 +59,19 @@ class Watch(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["user", "vulnerability"], name="unique_watch_per_user"),
+        ]
+
+
+class Asset(models.Model):
+    # A vendor/product pair the user runs, matched against KEV's vendorProject/product
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    vendor_project = models.CharField(max_length=255)
+    product = models.CharField(max_length=255)
+
+    class Meta:
+        constraints = [
+            # Lower() so "Acme/Widget" and "acme/widget" count as the same asset
+            models.UniqueConstraint(
+                "user", Lower("vendor_project"), Lower("product"), name="unique_asset_per_user_ci",
+            ),
         ]

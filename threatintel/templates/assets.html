@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Assets{% endblock %}
+{% block content %}
+  <h1>Assets</h1>
+  <form method="post" action="/assets/add/" class="mb-4">
+    {% csrf_token %}
+    {{ form }}
+    <button type="submit" class="btn btn-primary mt-2">Add asset</button>
+  </form>
+  {% if assets %}
+    <table class="table">
+      <thead><tr><th>Vendor</th><th>Product</th><th></th></tr></thead>
+      <tbody>
+        {% for asset in assets %}
+          <tr>
+            <td>{{ asset.vendor_project }}</td>
+            <td>{{ asset.product }}</td>
+            <td class="text-end">
+              <form method="post" action="/assets/{{ asset.pk }}/delete/">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p>You aren't tracking any assets yet.</p>
+  {% endif %}
+{% endblock %}

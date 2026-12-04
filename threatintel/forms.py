@@ -4,7 +4,7 @@
 
 from django import forms
 
-from threatintel.models import Watch
+from threatintel.models import Asset, Watch
 
 
 class WatchNoteForm(forms.ModelForm):
@@ -12,3 +12,10 @@ class WatchNoteForm(forms.ModelForm):
     class Meta:
         model = Watch
         fields = ["note"]
+
+
+class AssetForm(forms.ModelForm):
+    # user is never a form field; the view sets it from request.user
+    class Meta:
+        model = Asset
+        fields = ["vendor_project", "product"]
