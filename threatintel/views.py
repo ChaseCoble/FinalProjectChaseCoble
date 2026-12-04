@@ -1,6 +1,6 @@
 # INF601 - Advanced Programming in Python
 # Chase Coble
-# Mini Project 6
+# Final Project
 
 from datetime import timedelta
 
@@ -22,7 +22,7 @@ from threatintel.fetch import FetchError
 from threatintel.forms import AssetForm, WatchNoteForm
 from threatintel.models import Asset, Vulnerability, Watch
 from threatintel.nvd_cache import nvd_is_stale
-from threatintel.sources import parse_kev, parse_nvd, validate_cve_id
+from threatintel.sources import parse_kev, parse_nvd
 
 LOGIN_LIMIT, LOGIN_WINDOW = 5, timedelta(minutes=15)
 REGISTER_LIMIT, REGISTER_WINDOW = 5, timedelta(hours=1)
@@ -137,10 +137,11 @@ def fetch_nvd_for(vuln):
 
 
 def detail(request, cve_id):
-    # Validate before any lookup or fetch
-    if not validate_cve_id(cve_id):
-        raise Http404
-    vuln = get_object_or_404(Vulnerability, cve_id=cve_id)
+    # Validated before any lookup or fetch; malformed and unknown are both a plain 404
+    try:
+        vuln = services.get_vulnerability(cve_id)
+    except (services.MalformedCveId, services.UnknownCve):
+        raise Http404 from None
     nvd_unavailable = False
     # Anonymous visitors only ever see what is already cached
     if request.user.is_authenticated and nvd_is_stale(vuln.nvd_status, vuln.nvd_fetched_at, services.now()):
@@ -160,11 +161,13 @@ def watchlist(request):
 @login_required
 @require_POST
 def watch_add(request, cve_id):
-    if not validate_cve_id(cve_id):
-        raise Http404
-    vuln = get_object_or_404(Vulnerability, cve_id=cve_id)
-    _, created = Watch.objects.get_or_create(user=request.user, vulnerability=vuln)
-    if not created:
+    try:
+        vuln = services.get_vulnerability(cve_id)
+    except (services.MalformedCveId, services.UnknownCve):
+        raise Http404 from None
+    try:
+        services.add_watch(request.user, vuln)
+    except services.AlreadyWatching:
         messages.info(request, f"You are already watching {vuln.cve_id}.")
     return redirect("dashboard")
 

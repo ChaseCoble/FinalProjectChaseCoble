@@ -1,6 +1,6 @@
 # INF601 - Advanced Programming in Python
 # Chase Coble
-# Mini Project 6
+# Final Project
 
 from django.contrib import admin
 from django.contrib.auth import REDIRECT_FIELD_NAME

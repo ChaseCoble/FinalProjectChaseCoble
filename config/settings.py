@@ -1,6 +1,6 @@
 # INF601 - Advanced Programming in Python
 # Chase Coble
-# Mini Project 6
+# Final Project
 
 """
 Django settings for config project.
@@ -191,3 +191,4 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+CSRF_TRUSTED_ORIGINS = os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",") if os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS") else []

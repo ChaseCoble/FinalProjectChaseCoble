@@ -6,7 +6,6 @@ import functools
 import json
 
 from django.core.paginator import Paginator
-from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
@@ -15,7 +14,6 @@ from django.views.decorators.http import require_GET, require_POST
 
 from threatintel import services
 from threatintel.models import Vulnerability, Watch
-from threatintel.sources import validate_cve_id
 
 API_PAGE_SIZE = 20
 RECENT_LIMIT = 10
@@ -57,13 +55,12 @@ def api_token_required(view):
 
 
 def find_vulnerability(cve_id):
-    # Validate before any lookup; returns (vulnerability, None) or (None, error response)
-    if not validate_cve_id(cve_id):
-        return None, error("malformed cve id", 404)
-    vuln = Vulnerability.objects.filter(cve_id=cve_id).first()
-    if vuln is None:
-        return None, error("unknown cve", 404)
-    return vuln, None
+    # services.get_vulnerability holds the rules; this only maps its errors
+    # to responses. Returns (vulnerability, None) or (None, error response)
+    try:
+        return services.get_vulnerability(cve_id), None
+    except (services.MalformedCveId, services.UnknownCve) as exc:
+        return None, error(exc.message, 404)
 
 
 @csrf_exempt
@@ -150,15 +147,13 @@ def watchlist_add(request, user, cve_id):
         note = data.get("note", "")
         if not isinstance(note, str):
             return error("note must be a string", 400)
-    # create() skips the model's max_length check, so enforce it here as the web form does
-    if len(note) > Watch._meta.get_field("note").max_length:
-        return error("note too long", 400)
-    # The (user, vulnerability) unique constraint decides what counts as a duplicate
+    # Note length and duplicates are services.add_watch's rules
     try:
-        with transaction.atomic():
-            Watch.objects.create(user=user, vulnerability=vuln, note=note)
-    except IntegrityError:
-        return error("already watching", 409)
+        services.add_watch(user, vuln, note)
+    except services.NoteTooLong as exc:
+        return error(exc.message, 400)
+    except services.AlreadyWatching as exc:
+        return error(exc.message, 409)
     return JsonResponse({"cve_id": vuln.cve_id, "note": note}, status=201)
 
 

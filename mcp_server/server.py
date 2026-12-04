@@ -19,9 +19,13 @@ from mcp.types import CallToolResult, TextContent
 # deployed Django app's /api/ endpoints over HTTP, with the caller's token
 # as a Bearer header. The Django app resolves the token and scopes the data.
 API_BASE_URL = os.environ.get("THREATINTEL_API_BASE_URL", "").rstrip("/")
-# urllib would also open file:// and other schemes, so only http(s) is allowed
-if urllib.parse.urlsplit(API_BASE_URL).scheme not in ("http", "https"):
-    sys.exit("THREATINTEL_API_BASE_URL must be set to an http:// or https:// URL")
+# The token is a bearer secret sent on every call, so it only ever goes over
+# https://. Plain http:// is allowed for localhost only (the test suite's
+# live_server). This also refuses file:// and other schemes urllib would open.
+LOCAL_HOSTS = ("localhost", "127.0.0.1")
+_base = urllib.parse.urlsplit(API_BASE_URL)
+if not (_base.scheme == "https" or (_base.scheme == "http" and _base.hostname in LOCAL_HOSTS)):
+    sys.exit("THREATINTEL_API_BASE_URL must be an https:// URL (http:// only for localhost or 127.0.0.1)")
 
 HTTP_TIMEOUT_SECONDS = 10
 

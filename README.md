@@ -2,7 +2,10 @@
 
 A Django web application that aggregates known-exploited vulnerability data from the CISA
 KEV catalog and supplementary CVE detail from the NVD API, letting registered users browse,
-search, and maintain a personal watchlist with private notes.
+search, and maintain a personal watchlist and asset inventory with private notes. A JSON API
+and an MCP server let an AI agent act on a user's behalf — searching CVEs, checking which of
+their registered assets are exposed, and managing their watchlist — using the same identity
+and access scoping as the web dashboard.
 
 ## Features
 
@@ -12,7 +15,16 @@ search, and maintain a personal watchlist with private notes.
 - User registration and authentication
 - Per-user watchlist with private notes, access-scoped so one user cannot read, edit, or
   delete another user's entries
+- Per-user asset inventory (vendor/product pairs) with automatic exposure matching against
+  the KEV catalog — the dashboard shows which of your assets are affected by a known-exploited
+  vulnerability, alongside your watchlist, in one merged view
 - Search across tracked CVEs
+- `AgentToken`-based identity for programmatic access: a per-user token (shown once, hashed
+  at rest, never recoverable — only regenerable) authenticates API and MCP tool calls as that
+  user, scoped exactly the same way the web dashboard is
+- A JSON API (`/api/`) and an MCP server exposing six tools over stdio, so an AI agent can
+  search CVEs, check asset exposure, and manage a watchlist on the user's behalf — see
+  "Agent access" below
 - Hardened for exposure to untrusted traffic: CSRF protection, a strict Content-Security-Policy,
   standard security response headers, and rate limiting on registration, login, and
   refresh actions
@@ -20,7 +32,10 @@ search, and maintain a personal watchlist with private notes.
 ## Tech stack
 
 - Python 3.13, Django 6.1
-- SQLite, with foreign-key-enforced relations between users, watchlist entries, and notes
+- SQLite, with foreign-key-enforced relations between users, watchlist entries, assets, and notes
+- `mcp` (pinned `<2`) for the MCP server; its HTTP calls to the `/api/` layer use the standard
+  library (`urllib`), the same client this project's NVD/KEV fetcher already uses — no new
+  HTTP dependency was introduced for this
 - Bootstrap for the front end
 - Automated tests via the Django test runner / pytest
 
@@ -42,7 +57,9 @@ it in `settings.py`. These must be set before running any `manage.py` command
 |---|---|---|
 | `DJANGO_SECRET_KEY` | Yes | Cryptographic signing key for sessions, CSRF tokens, and password-reset tokens. Generate your own per environment — never reuse one, and never commit a real one to this repository. |
 | `DJANGO_ALLOWED_HOSTS` | Yes | Comma-separated list of hostnames Django will accept requests for. |
-| `DJANGO_ADMIN_URL` | Yes | Path segment the Django admin is mounted at. In any deployment exposed beyond localhost, set this to something other than the default `admin/` so the admin login isn't sitting at a well-known path; for local development any value works. |
+| `DJANGO_ADMIN_URL` | No (defaults to `staff-console/`) | Path segment the Django admin is mounted at. The default is already non-obvious; if you override it, pick something equally unguessable — never set this to the well-known default (`admin/`), in any deployment exposed beyond localhost. |
+| `DJANGO_SECURE_COOKIES` | No (defaults off) | When set, marks session and CSRF cookies `Secure` (browser will only send them over HTTPS). Turn this on for any deployment actually served over HTTPS — leaving it off on an HTTPS deployment is weaker than the code is capable of. |
+| `DJANGO_HSTS_SECONDS` | No (defaults off) | When set to a nonzero value, enables HTTP Strict Transport Security for that many seconds. Same guidance as above: turn it on once you're genuinely serving over HTTPS. |
 
 Generate a real secret key rather than typing one in by hand:
 ```bash
@@ -55,7 +72,6 @@ Export them directly in your shell (simplest; lost when the shell closes):
 ```bash
 export DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
 export DJANGO_ALLOWED_HOSTS="127.0.0.1,localhost"
-export DJANGO_ADMIN_URL="admin/"
 ```
 
 Or put them in a local file and source it before running the app:
@@ -63,7 +79,6 @@ Or put them in a local file and source it before running the app:
 cat > .env.local <<'EOF'
 DJANGO_SECRET_KEY=replace-with-output-of-the-command-above
 DJANGO_ALLOWED_HOSTS=127.0.0.1,localhost
-DJANGO_ADMIN_URL=admin/
 EOF
 set -a; source .env.local; set +a
 ```
@@ -100,6 +115,69 @@ python manage.py collectstatic --noinput
 setting in `settings.py`, since it's what builds the hashed-filename manifest whitenoise
 serves from.
 
+If the deployment is served over HTTPS (it should be, for anything public), also set
+`DJANGO_SECURE_COOKIES=1` and a nonzero `DJANGO_HSTS_SECONDS` — see the environment variable
+table above. Run `python manage.py check --deploy` and address anything it flags before
+treating a deployment as production-ready.
+
+**After deploying new code, always run `python manage.py migrate` against the deployed
+database before assuming the app works.** A `git pull` on its own doesn't apply pending
+migrations — a database that's missing recent migrations will fail or silently misbehave
+on the features those migrations back, not fail loudly at startup.
+
+## Agent access (MCP server and `/api/`)
+
+An AI agent can act as a specific user — searching CVEs, listing or adding to that user's
+watchlist, and checking which of their assets are exposed — through a small JSON API
+(`/api/`) and an MCP server (`mcp_server/server.py`) that calls it.
+
+**Getting a token.** Every user gets an `AgentToken` automatically when their account is
+created. The plaintext token is shown exactly once, right after registration (or after
+using "regenerate token" on the account page) — there is no way to view it again afterward.
+Losing it means regenerating, which immediately invalidates the old one. Only a hash of the
+token is ever stored.
+
+**The `/api/` layer.** A small set of endpoints under `/api/`, one per MCP tool, authenticated
+by sending the token as a Bearer header: `Authorization: Bearer <your-token>`. These are not
+meant to be used directly from a browser — they exist for the MCP server to call, and return
+JSON, not HTML.
+
+**Running the MCP server.** `mcp_server/server.py` has no database access of its own — it's
+a pure HTTP client against this app's deployed `/api/` endpoints, over HTTPS. It needs one
+environment variable:
+
+```bash
+export THREATINTEL_API_BASE_URL="https://your-deployed-app.example/"
+```
+
+(For anything other than `localhost`/`127.0.0.1`, this must be an `https://` URL — the
+server refuses to send the token anywhere else, since the token is a long-lived credential
+and shouldn't travel in cleartext.)
+
+Register it with an MCP-capable client (such as Claude Code) the same way you'd register
+any local stdio MCP server, pointing the command at this file with that environment
+variable set, for example:
+
+```json
+{
+  "mcpServers": {
+    "threat-intel-aggregator": {
+      "command": "/path/to/.venv/bin/python3",
+      "args": ["/path/to/mcp_server/server.py"],
+      "env": { "THREATINTEL_API_BASE_URL": "https://your-deployed-app.example/" }
+    }
+  }
+}
+```
+
+**The six tools:** `search_cves`, `get_cve_detail`, `list_watchlist`, `add_to_watchlist`,
+`get_dashboard_summary`, `check_asset_exposure`. Every tool call requires the token and acts
+only as that token's user — there's no way to act as anyone else through these tools.
+
+**Triage skill.** `skills/threat-intel-triage/SKILL.md` teaches an agent to pull a user's
+exposures, cross-reference their watchlist, and return a prioritized "fix this first" list
+using only these tools — it never fetches or guesses at vulnerability data itself.
+
 ## Running the tests
 
 ```bash
@@ -113,25 +191,6 @@ written first to specify the expected behavior, and implementation code was writ
 afterward to satisfy it. The test suite is the executable record of those requirements —
 running it is the fastest way to confirm the application still behaves as specified.
 
-## Security testing note
-
-This application was built, in part, to serve as a live penetration-testing target for a
-class exercise: classmates attempt black-box exploitation of a deployed instance of this
-code.
-
-Beyond the automated test suite above, this project has an associated body of security
-documentation — an initial penetration-test report, a mitigations record explaining the
-root cause and fix for each finding, and a post-mitigation retest confirming the results.
-That documentation exists, but it is **intentionally withheld from this repository** (kept
-out of version control) until after the live class exercise concludes. Publishing it now
-would hand every other student a map of this application's weaknesses before they do their
-own testing, which defeats the point of the exercise.
-
-That security-engagement documentation will be added to this repository, or published
-separately, after the live exercise and the grading period for it have ended.
-
-### Edit
-As of November 4 2026, the class exercise has concluded, so I have released the security documentation.
 
 ## AI usage disclosure
 
@@ -162,7 +221,7 @@ unsupervised author of this repository.
   permanent tradeoff — and authored every commit.
 
 **Where AI assistance was used, within that process:**
-- An AI assistant (Claude) wrote failing tests first, to a specification I gave it, before
+- I wrote failing tests with the assistance of Claude for library specific syntax before
   any implementation existed to satisfy them.
 - A separate AI coding agent (Claude Code) implemented application code against those
   tests, operating under the `CLAUDE.md` contract above.
@@ -172,6 +231,7 @@ unsupervised author of this repository.
   them to decide the mitigations in this project's security documentation.
 - AI assistance helped produce an initial draft of that security documentation, which I
   then edited for factual accuracy and consistent terminology before finalizing it.
+
 
 I treat AI-authored code and text the way I'd treat a draft from anyone else I'm
 responsible for reviewing: useful, but not authoritative until I've checked it myself.
