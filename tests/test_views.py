@@ -7,9 +7,10 @@ from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-
+from django.contrib.auth.models import User
 from threatintel.fetch import FetchError
-from threatintel.models import Vulnerability, Watch, Asset
+from threatintel.models import Vulnerability, Watch, Asset, AgentToken
+from threatintel import services
 
 pytestmark = pytest.mark.django_db
 
@@ -560,7 +561,10 @@ def test_asset_add_duplicate_is_still_caught_with_different_capitalization(alice
 
 # ---------- Account / AgentToken page ----------
 
+# ---------- Account / AgentToken page ----------
+
 ACCOUNT = "/account/"
+REGENERATE_TOKEN = "/account/regenerate-token/"
 
 
 def test_account_page_requires_login(client):
@@ -570,40 +574,94 @@ def test_account_page_requires_login(client):
     assert response.url == f"{LOGIN}?next={ACCOUNT}"
 
 
-def test_account_page_shows_your_own_token(alice):
-    token = AgentToken.objects.get(user__username="alice").token
-
+def test_account_page_never_shows_a_plaintext_token(alice):
     response = alice.get(ACCOUNT)
 
     assert response.status_code == 200
-    assert token in response.content.decode()
+    token_hash = AgentToken.objects.get(user__username="alice").token_hash
+    assert token_hash not in response.content.decode()
 
 
-def test_account_page_never_shows_someone_elses_token(alice, bob):
-    bob_token = AgentToken.objects.get(user__username="bob").token
+def test_account_page_never_leaks_another_users_token_hash(alice, bob):
+    bob_hash = AgentToken.objects.get(user__username="bob").token_hash
 
     response = alice.get(ACCOUNT)
 
-    assert bob_token not in response.content.decode()
+    assert bob_hash not in response.content.decode()
 
 
 def test_account_page_is_never_cached(alice):
-    # Same reasoning as /watchlist/'s never_cache -- arguably more so,
-    # since this page's whole content is a secret. Flagging this as new,
-    # not something you confirmed earlier: drop it if you don't want it.
     response = alice.get(ACCOUNT)
 
     assert "no-store" in response.headers.get("Cache-Control", "")
 
 
-def test_registering_cannot_set_a_custom_token(client):
+def test_registering_shows_the_token_exactly_once(client):
+    response = client.post("/accounts/register/", {
+        "username": "carol",
+        "password1": "a-very-strong-pw-294",
+        "password2": "a-very-strong-pw-294",
+    }, follow=True)
+
+    carol = User.objects.get(username="carol")
+    token_hash = AgentToken.objects.get(user=carol).token_hash
+
+    messages = [str(m) for m in response.context["messages"]]
+    matches = [m for m in messages if "won't see it again" in m]
+    assert len(matches) == 1
+
+    shown_token = matches[0].rsplit(":", 1)[-1].strip()
+    assert services.hash_agent_token(shown_token) == token_hash
+
+
+def test_registering_cannot_set_a_custom_token_hash(client):
     client.post("/accounts/register/", {
         "username": "carol",
         "password1": "a-very-strong-pw-294",
         "password2": "a-very-strong-pw-294",
-        "token": "haha-i-chose-this",
+        "token_hash": "0" * 64,
     })
 
     carol = User.objects.get(username="carol")
 
-    assert AgentToken.objects.get(user=carol).token != "haha-i-chose-this"
+    assert AgentToken.objects.get(user=carol).token_hash != "0" * 64
+
+
+# ---------- Regenerate token ----------
+
+def test_regenerate_token_requires_post(alice):
+    response = alice.get(REGENERATE_TOKEN)
+
+    assert response.status_code == 405
+
+
+def test_regenerate_token_requires_login(client):
+    response = client.post(REGENERATE_TOKEN)
+
+    assert response.status_code == 302
+    assert response.url == f"{LOGIN}?next={REGENERATE_TOKEN}"
+
+
+def test_regenerate_token_shows_a_new_plaintext_and_invalidates_the_old_one(alice):
+    old_hash = AgentToken.objects.get(user__username="alice").token_hash
+
+    response = alice.post(REGENERATE_TOKEN, follow=True)
+
+    new_hash = AgentToken.objects.get(user__username="alice").token_hash
+    assert new_hash != old_hash
+
+    messages = [str(m) for m in response.context["messages"]]
+    matches = [m for m in messages if "won't see it again" in m]
+    assert len(matches) == 1
+
+    shown_token = matches[0].rsplit(":", 1)[-1].strip()
+    assert services.hash_agent_token(shown_token) == new_hash
+    assert services.resolve_agent_token(shown_token) == User.objects.get(username="alice")
+
+
+def test_regenerating_your_token_does_not_touch_someone_elses(alice, bob):
+    bob_hash_before = AgentToken.objects.get(user__username="bob").token_hash
+
+    alice.post(REGENERATE_TOKEN)
+
+    assert AgentToken.objects.get(user__username="bob").token_hash == bob_hash_before

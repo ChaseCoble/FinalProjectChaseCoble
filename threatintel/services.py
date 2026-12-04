@@ -2,14 +2,19 @@
 # Chase Coble
 # Mini Project 6
 
+import hashlib
 import logging
+import secrets
 from datetime import date, datetime, timezone
 
+from django.conf import settings
 from django.db import transaction
+from django.db.models.signals import post_save
+from django.dispatch import receiver
 from django.db.models import Q
 
 from threatintel.fetch import fetch_kev, fetch_nvd  # noqa: F401 (callers use services.fetch_*)
-from threatintel.models import Asset, Vulnerability
+from threatintel.models import AgentToken, Asset, Vulnerability
 
 logger = logging.getLogger(__name__)
 
@@ -57,3 +62,32 @@ def exposure_for_user(user):
     if not match:
         return Vulnerability.objects.none()
     return Vulnerability.objects.filter(match)
+
+
+def hash_agent_token(plaintext):
+    return hashlib.sha256(plaintext.encode()).hexdigest()
+
+
+def mint_agent_token(user):
+    # Replaces any existing token, so the old plaintext stops resolving.
+    # The plaintext is only returned and kept on the in-memory user object,
+    # long enough for the calling view to show it once; it is never stored or logged.
+    plaintext = secrets.token_urlsafe(32)
+    AgentToken.objects.update_or_create(user=user, defaults={"token_hash": hash_agent_token(plaintext)})
+    user.agent_token_plaintext = plaintext
+    return plaintext
+
+
+@receiver(post_save, sender=settings.AUTH_USER_MODEL)
+def mint_agent_token_on_create(sender, instance, created, **kwargs):
+    # Only on creation, so saving a user later never rotates their token
+    if created:
+        mint_agent_token(instance)
+
+
+def resolve_agent_token(token):
+    # Re-resolved on every MCP call; never logged, since it is a bearer secret
+    if not token:
+        return None
+    agent_token = AgentToken.objects.select_related("user").filter(token_hash=hash_agent_token(token)).first()
+    return agent_token.user if agent_token else None

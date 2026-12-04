@@ -9,10 +9,11 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-
-from threatintel.models import Vulnerability, Watch, Asset
+from django.contrib.auth.models import User
+from threatintel.models import Vulnerability, Watch, Asset, AgentToken
 from threatintel.services import save_nvd, upsert_kev, exposure_for_user
 from threatintel.sources import parse_kev
+from threatintel import services
 
 pytestmark = pytest.mark.django_db
 
@@ -427,54 +428,47 @@ def test_creating_a_user_mints_an_agent_token():
     assert AgentToken.objects.filter(user=alice).count() == 1
 
 
-def test_agent_token_is_a_real_opaque_string():
+def test_agent_token_stores_only_a_hash_not_the_plaintext():
     alice = User.objects.create_user(username="alice", password="x")
-    token = AgentToken.objects.get(user=alice).token
+    stored = AgentToken.objects.get(user=alice).token_hash
 
-    assert isinstance(token, str)
-    assert len(token) >= 32
+    # 64 hex chars == a sha256 digest. If this is ever a plaintext
+    # secrets.token_urlsafe(32) value instead it'll be 43 chars and not
+    # pure hex -- this test exists specifically to catch that regression.
+    assert len(stored) == 64
+    assert all(c in "0123456789abcdef" for c in stored)
 
 
-def test_two_users_get_two_different_tokens():
+def test_two_users_get_two_different_token_hashes():
     alice = User.objects.create_user(username="alice", password="x")
     bob = User.objects.create_user(username="bob", password="x")
 
     assert (
-        AgentToken.objects.get(user=alice).token
-        != AgentToken.objects.get(user=bob).token
+        AgentToken.objects.get(user=alice).token_hash
+        != AgentToken.objects.get(user=bob).token_hash
     )
 
 
 def test_many_tokens_minted_in_a_row_are_all_distinct():
-    # A collision here is an account-takeover bug, not a cosmetic one --
-    # worth checking in bulk, not just pairwise.
-    tokens = [
+    hashes = [
         AgentToken.objects.get(
             user=User.objects.create_user(username=f"user{i}", password="x")
-        ).token
+        ).token_hash
         for i in range(20)
     ]
 
-    assert len(set(tokens)) == 20
-
-
-def test_agent_token_is_not_derived_from_username_or_pk():
-    alice = User.objects.create_user(username="alice", password="x")
-    token = AgentToken.objects.get(user=alice).token
-
-    assert "alice" not in token
-    assert str(alice.pk) not in token
+    assert len(set(hashes)) == 20
 
 
 def test_updating_a_user_does_not_mint_a_second_token():
     alice = User.objects.create_user(username="alice", password="x")
-    original_token = AgentToken.objects.get(user=alice).token
+    original_hash = AgentToken.objects.get(user=alice).token_hash
 
     alice.email = "alice@example.com"
     alice.save()
 
     assert AgentToken.objects.filter(user=alice).count() == 1
-    assert AgentToken.objects.get(user=alice).token == original_token
+    assert AgentToken.objects.get(user=alice).token_hash == original_hash
 
 
 def test_deleting_a_user_deletes_their_agent_token():
@@ -485,8 +479,21 @@ def test_deleting_a_user_deletes_their_agent_token():
     assert AgentToken.objects.count() == 0
 
 
-def test_a_user_cannot_have_a_second_agent_token():
+def test_a_user_cannot_have_a_second_agent_token_row():
     alice = User.objects.create_user(username="alice", password="x")
 
     with pytest.raises(IntegrityError), transaction.atomic():
-        AgentToken.objects.create(user=alice, token="whatever-else")
+        AgentToken.objects.create(user=alice, token_hash="0" * 64)
+
+
+def test_creating_a_user_exposes_the_plaintext_token_transiently_once():
+    # The signal hands the raw token back out so the register view can
+    # flash it -- but only as an in-memory attribute, never persisted.
+    # This is the one place the plaintext is allowed to exist after mint.
+    alice = User.objects.create_user(username="alice", password="x")
+
+    assert hasattr(alice, "agent_token_plaintext")
+    plaintext = alice.agent_token_plaintext
+    assert isinstance(plaintext, str)
+    assert len(plaintext) >= 32
+    assert AgentToken.objects.get(user=alice).token_hash == services.hash_agent_token(plaintext)

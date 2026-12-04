@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Account{% endblock %}
+{% block content %}
+  <h1>Account</h1>
+  <h2 class="h5">Agent token</h2>
+  <p>Your MCP agent uses a token to act as you. Only a hash of it is stored, so it can't be shown again. If you've lost it, or think someone else has it, generate a new one. The old token stops working immediately.</p>
+  <form method="post" action="/account/regenerate-token/">
+    {% csrf_token %}
+    <button type="submit" class="btn btn-warning">Generate a new token</button>
+  </form>
+{% endblock %}

@@ -75,3 +75,9 @@ class Asset(models.Model):
                 "user", Lower("vendor_project"), Lower("product"), name="unique_asset_per_user_ci",
             ),
         ]
+
+
+class AgentToken(models.Model):
+    # Only sha256(plaintext) is stored; a lost token can be replaced, never recovered
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    token_hash = models.CharField(max_length=64, unique=True)

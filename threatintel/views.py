@@ -82,7 +82,10 @@ def register(request):
         throttle.record("register", address, services.now())
         form = UserCreationForm(request.POST)
         if form.is_valid():
-            form.save()  # not logged in: the user signs in on the next page
+            user = form.save()  # not logged in: the user signs in on the next page
+            # The post_save signal minted a token; this is the only time it is shown
+            plaintext = user.agent_token_plaintext
+            messages.success(request, f"Your agent token (copy it now, you won't see it again): {plaintext}")
             return redirect(settings.LOGIN_URL)
     else:
         form = UserCreationForm()
@@ -217,6 +220,23 @@ def asset_delete(request, pk):
     # Scoped to request.user: someone else's asset is a plain 404
     get_object_or_404(Asset, user=request.user, pk=pk).delete()
     return redirect("asset_list")
+
+
+@never_cache
+@login_required
+@require_http_methods(["GET"])
+def account(request):
+    # Only a hash is stored, so there is no token to show here, just the regenerate button
+    return render(request, "account.html")
+
+
+@login_required
+@require_POST
+def regenerate_token(request):
+    # Scoped to request.user; the old token stops working immediately
+    plaintext = services.mint_agent_token(request.user)
+    messages.success(request, f"Your agent token (copy it now, you won't see it again): {plaintext}")
+    return redirect("account")
 
 
 @login_required
